@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 const CAPTURE_INTERVAL_MS = 2000;
 const JPEG_QUALITY = 0.85;
+const MAX_LOG_LINES = 50;
 
 function getVisionApiUrl(): string {
   const base = import.meta.env.BASE_URL;
@@ -10,16 +11,92 @@ function getVisionApiUrl(): string {
 
 type Status = "idle" | "starting" | "running" | "error";
 
+interface DetectionBox {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+interface Detection {
+  label: string;
+  confidence: number;
+  distance_m: number;
+  box: DetectionBox;
+}
+
+interface PathInfo {
+  overlay_png: string | null;
+  found: boolean;
+  target: { x: number; y: number } | null;
+  direction: "left" | "right" | "ahead" | null;
+}
+
+interface LogLine {
+  id: number;
+  time: string;
+  text: string;
+}
+
+function loadImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Failed to load overlay image"));
+    img.src = src;
+  });
+}
+
+function drawArrow(
+  ctx: CanvasRenderingContext2D,
+  fromX: number,
+  fromY: number,
+  toX: number,
+  toY: number
+) {
+  const headLength = 16;
+  const angle = Math.atan2(toY - fromY, toX - fromX);
+
+  ctx.save();
+  ctx.strokeStyle = "#38bdf8";
+  ctx.fillStyle = "#38bdf8";
+  ctx.lineWidth = 4;
+  ctx.lineCap = "round";
+
+  ctx.beginPath();
+  ctx.moveTo(fromX, fromY);
+  ctx.lineTo(toX, toY);
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.moveTo(toX, toY);
+  ctx.lineTo(
+    toX - headLength * Math.cos(angle - Math.PI / 6),
+    toY - headLength * Math.sin(angle - Math.PI / 6)
+  );
+  ctx.lineTo(
+    toX - headLength * Math.cos(angle + Math.PI / 6),
+    toY - headLength * Math.sin(angle + Math.PI / 6)
+  );
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
 export default function Home() {
   const videoRef = useRef<HTMLVideoElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const captureCanvasRef = useRef<HTMLCanvasElement>(null);
+  const debugCanvasRef = useRef<HTMLCanvasElement>(null);
+  const logListRef = useRef<HTMLDivElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const runningRef = useRef(false);
   const inFlightRef = useRef(false);
+  const logIdRef = useRef(0);
 
   const [status, setStatus] = useState<Status>("idle");
   const [sentence, setSentence] = useState("Press Start to begin.");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [logLines, setLogLines] = useState<LogLine[]>([]);
 
   const speak = useCallback((text: string) => {
     if (!("speechSynthesis" in window)) return;
@@ -29,10 +106,72 @@ export default function Home() {
     window.speechSynthesis.speak(utterance);
   }, []);
 
+  const appendLog = useCallback((text: string) => {
+    const time = new Date().toLocaleTimeString();
+    logIdRef.current += 1;
+    setLogLines((prev) => {
+      const next = [...prev, { id: logIdRef.current, time, text }];
+      return next.length > MAX_LOG_LINES
+        ? next.slice(next.length - MAX_LOG_LINES)
+        : next;
+    });
+  }, []);
+
+  const drawDebugOverlay = useCallback(
+    async (detections: Detection[], path: PathInfo | null | undefined) => {
+      const captureCanvas = captureCanvasRef.current;
+      const debugCanvas = debugCanvasRef.current;
+      if (!captureCanvas || !debugCanvas) return;
+
+      debugCanvas.width = captureCanvas.width;
+      debugCanvas.height = captureCanvas.height;
+      const ctx = debugCanvas.getContext("2d");
+      if (!ctx) return;
+
+      ctx.drawImage(captureCanvas, 0, 0);
+
+      if (path?.overlay_png) {
+        try {
+          const overlayImg = await loadImage(path.overlay_png);
+          ctx.drawImage(overlayImg, 0, 0, debugCanvas.width, debugCanvas.height);
+        } catch {
+          // ignore overlay load failures, still show boxes below
+        }
+      }
+
+      ctx.font = "14px sans-serif";
+      ctx.textBaseline = "top";
+      for (const det of detections) {
+        const { x1, y1, x2, y2 } = det.box;
+        ctx.strokeStyle = "#facc15";
+        ctx.lineWidth = 2;
+        ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+
+        const label = `${det.label} ${det.distance_m.toFixed(1)}m`;
+        const textWidth = ctx.measureText(label).width;
+        ctx.fillStyle = "rgba(0, 0, 0, 0.7)";
+        ctx.fillRect(x1, Math.max(y1 - 18, 0), textWidth + 8, 18);
+        ctx.fillStyle = "#facc15";
+        ctx.fillText(label, x1 + 4, Math.max(y1 - 18, 0) + 2);
+      }
+
+      if (path?.found && path.target) {
+        drawArrow(
+          ctx,
+          debugCanvas.width / 2,
+          debugCanvas.height,
+          path.target.x,
+          path.target.y
+        );
+      }
+    },
+    []
+  );
+
   const captureAndSend = useCallback(async () => {
     if (!runningRef.current || inFlightRef.current) return;
     const video = videoRef.current;
-    const canvas = canvasRef.current;
+    const canvas = captureCanvasRef.current;
     if (!video || !canvas || video.videoWidth === 0) return;
 
     inFlightRef.current = true;
@@ -64,19 +203,39 @@ export default function Home() {
 
       const data = await response.json();
       const text: string = data.sentence ?? "No response from server.";
+      const detections: Detection[] = Array.isArray(data.detections)
+        ? data.detections
+        : [];
+      const path: PathInfo | null = data.path ?? null;
+
       setSentence(text);
       setErrorMessage(null);
       speak(text);
+      drawDebugOverlay(detections, path);
+
+      const detSummary =
+        detections.length > 0
+          ? detections
+              .map((d) => `${d.label}(${d.distance_m.toFixed(1)}m)`)
+              .join(", ")
+          : "none";
+      const pathSummary = path?.found
+        ? `open ${path.direction}`
+        : "no clear path";
+      appendLog(
+        `spoke: "${text}" | detections: ${detSummary} | path: ${pathSummary}`
+      );
     } catch (err) {
       const message = err instanceof Error ? err.message : "Unknown error";
       setErrorMessage(message);
+      appendLog(`error: ${message}`);
     } finally {
       inFlightRef.current = false;
       if (runningRef.current) {
         window.setTimeout(captureAndSend, CAPTURE_INTERVAL_MS);
       }
     }
-  }, [speak]);
+  }, [speak, appendLog, drawDebugOverlay]);
 
   const start = useCallback(async () => {
     setStatus("starting");
@@ -126,6 +285,13 @@ export default function Home() {
     };
   }, []);
 
+  useEffect(() => {
+    const el = logListRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [logLines]);
+
   const isRunning = status === "running" || status === "starting";
 
   return (
@@ -137,8 +303,8 @@ export default function Home() {
         </p>
       </header>
 
-      <main className="flex-1 min-h-0 flex flex-col items-center gap-3 px-3 py-3 max-w-md mx-auto w-full">
-        <div className="relative w-full flex-1 min-h-0 bg-card rounded-lg overflow-hidden border border-border">
+      <main className="flex-1 min-h-0 flex flex-col items-center gap-3 px-3 py-3 max-w-md mx-auto w-full overflow-y-auto">
+        <div className="relative w-full aspect-[3/4] shrink-0 bg-card rounded-lg overflow-hidden border border-border">
           <video
             ref={videoRef}
             className="w-full h-full object-cover"
@@ -155,7 +321,7 @@ export default function Home() {
           )}
         </div>
 
-        <canvas ref={canvasRef} className="hidden" />
+        <canvas ref={captureCanvasRef} className="hidden" />
 
         <div
           role="status"
@@ -189,6 +355,55 @@ export default function Home() {
         >
           {status === "starting" ? "Starting..." : isRunning ? "Stop" : "Start"}
         </button>
+
+        <section className="w-full shrink-0 flex flex-col gap-2">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-muted-foreground">
+              Debug view
+            </h2>
+            <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
+              <span className="flex items-center gap-1">
+                <span className="inline-block w-3 h-3 rounded-sm bg-green-500/60 border border-green-500" />
+                walkable
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="inline-block w-3 h-3 rounded-sm bg-red-500/60 border border-red-500" />
+                blocked
+              </span>
+            </div>
+          </div>
+          <div className="relative w-full aspect-[3/4] bg-card rounded-lg overflow-hidden border border-border">
+            <canvas
+              ref={debugCanvasRef}
+              className="w-full h-full object-contain"
+              data-testid="canvas-debug"
+            />
+          </div>
+        </section>
+
+        <section className="w-full shrink-0 flex flex-col gap-2 pb-3">
+          <h2 className="text-sm font-semibold text-muted-foreground">
+            Detection log
+          </h2>
+          <div
+            ref={logListRef}
+            data-testid="log-detections"
+            className="w-full h-40 overflow-y-auto rounded-lg border border-border bg-card px-3 py-2 text-xs font-mono flex flex-col gap-1"
+          >
+            {logLines.length === 0 ? (
+              <span className="text-muted-foreground">
+                No cycles yet. Press Start to begin.
+              </span>
+            ) : (
+              logLines.map((line) => (
+                <div key={line.id} className="text-muted-foreground">
+                  <span className="text-foreground">[{line.time}]</span>{" "}
+                  {line.text}
+                </div>
+              ))
+            )}
+          </div>
+        </section>
       </main>
     </div>
   );
