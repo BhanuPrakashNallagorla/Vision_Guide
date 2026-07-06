@@ -30,6 +30,8 @@ interface PathInfo {
   found: boolean;
   target: { x: number; y: number } | null;
   direction: "left" | "right" | "ahead" | null;
+  status: "open" | "partial" | "blocked" | "error" | "unknown";
+  reason: string;
 }
 
 interface LogLine {
@@ -97,6 +99,7 @@ export default function Home() {
   const [sentence, setSentence] = useState("Press Start to begin.");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [logLines, setLogLines] = useState<LogLine[]>([]);
+  const [isProcessing, setIsProcessing] = useState(false);
 
   const speak = useCallback((text: string) => {
     if (!("speechSynthesis" in window)) return;
@@ -163,6 +166,22 @@ export default function Home() {
           path.target.x,
           path.target.y
         );
+      } else if (path) {
+        const label =
+          path.status === "blocked"
+            ? "No safe path detected"
+            : path.status === "error"
+              ? "Path detection error"
+              : "No clear path — proceed carefully";
+        ctx.font = "bold 16px sans-serif";
+        ctx.textBaseline = "top";
+        const textWidth = ctx.measureText(label).width;
+        const padX = 10;
+        const boxX = (debugCanvas.width - (textWidth + padX * 2)) / 2;
+        ctx.fillStyle = "rgba(153, 27, 27, 0.85)";
+        ctx.fillRect(Math.max(boxX, 0), 8, textWidth + padX * 2, 28);
+        ctx.fillStyle = "#fef2f2";
+        ctx.fillText(label, Math.max(boxX, 0) + padX, 14);
       }
     },
     []
@@ -175,6 +194,7 @@ export default function Home() {
     if (!video || !canvas || video.videoWidth === 0) return;
 
     inFlightRef.current = true;
+    setIsProcessing(true);
     try {
       canvas.width = video.videoWidth;
       canvas.height = video.videoHeight;
@@ -198,11 +218,19 @@ export default function Home() {
       if (!runningRef.current) return;
 
       if (!response.ok) {
-        throw new Error(`Server responded with ${response.status}`);
+        let detail = "";
+        try {
+          const errBody = await response.json();
+          detail = errBody?.error ? `: ${errBody.error}` : "";
+        } catch {
+          // response body wasn't JSON; ignore
+        }
+        throw new Error(`Server responded with ${response.status}${detail}`);
       }
 
       const data = await response.json();
       const text: string = data.sentence ?? "No response from server.";
+      const logSentence: string = data.log_sentence ?? text;
       const detections: Detection[] = Array.isArray(data.detections)
         ? data.detections
         : [];
@@ -216,14 +244,17 @@ export default function Home() {
       const detSummary =
         detections.length > 0
           ? detections
-              .map((d) => `${d.label}(${d.distance_m.toFixed(1)}m)`)
+              .map(
+                (d) =>
+                  `${d.label}(${d.distance_m.toFixed(1)}m, conf ${d.confidence.toFixed(2)})`
+              )
               .join(", ")
           : "none";
-      const pathSummary = path?.found
-        ? `open ${path.direction}`
-        : "no clear path";
+      const pathSummary = path
+        ? `${path.status}${path.direction ? ` (${path.direction})` : ""} — ${path.reason}`
+        : "unknown";
       appendLog(
-        `spoke: "${text}" | detections: ${detSummary} | path: ${pathSummary}`
+        `spoke: "${text}" | raw: ${logSentence} | detections: ${detSummary} | path: ${pathSummary}`
       );
     } catch (err) {
       const message = err instanceof Error ? err.message : "Unknown error";
@@ -231,6 +262,7 @@ export default function Home() {
       appendLog(`error: ${message}`);
     } finally {
       inFlightRef.current = false;
+      setIsProcessing(false);
       if (runningRef.current) {
         window.setTimeout(captureAndSend, CAPTURE_INTERVAL_MS);
       }
@@ -317,6 +349,15 @@ export default function Home() {
               <span className="text-muted-foreground text-sm">
                 Camera preview will appear here
               </span>
+            </div>
+          )}
+          {isRunning && isProcessing && (
+            <div
+              className="absolute top-2 right-2 flex items-center gap-1.5 rounded-full bg-black/70 px-3 py-1.5 text-xs text-white"
+              data-testid="indicator-processing"
+            >
+              <span className="h-2 w-2 rounded-full bg-sky-400 animate-pulse" />
+              Processing frame…
             </div>
           )}
         </div>
