@@ -21,9 +21,9 @@ After `cv2.distanceTransform` + `cv2.minMaxLoc`, verify `open_mask[target_y, tar
 
 **Why:** Distance-transform maximum can fall on a component boundary pixel due to integer rounding; a direct mask check is the only reliable guard.
 
-## Key tuning values (current)
+## Tuning rationale (values are in app.py constants)
 
-- `CONFIDENCE_THRESHOLD = 0.25` — ultralytics default; 0.35 silently dropped legitimate detections
-- `BLOCK_DISTANCE_M = 8.0` — carves YOLO obstacles up to 8 m from the walkable mask; 3.0 left farther objects in the open path
-- `MIN_OPEN_REGION_FRACTION = 0.04` — fraction of the lower-half search area that must be open
-- `WALL_COLUMN_CHECK_FRACTION = 0.35` — fraction of frame height above a floor pixel to check for wall labels
+- `CONFIDENCE_THRESHOLD` — ultralytics default (0.25); higher values silently drop detections
+- `BLOCK_DISTANCE_M` — must be large enough to carve farther YOLO obstacles from the walkable mask; too small leaves objects in the open path
+- `MIN_OPEN_REGION_FRACTION` — resolution-independent (fraction, not pixel count)
+- `WALL_COLUMN_CHECK_FRACTION` — how far above a floor pixel to look for wall labels before blocking that column

@@ -22,6 +22,9 @@ import io
 import os
 import logging
 import base64
+import threading
+import time
+import traceback
 
 import cv2
 import numpy as np
@@ -29,6 +32,12 @@ import torch
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 from PIL import Image
+
+try:
+    import psutil as _psutil
+    _PSUTIL_AVAILABLE = True
+except ImportError:
+    _PSUTIL_AVAILABLE = False
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("vision_service")
@@ -53,37 +62,128 @@ WALKABLE_LABELS = {"road", "sidewalk"}
 BLOCKING_LABELS = {"wall", "building", "fence"}
 
 # Carve YOLO-detected obstacles out of the walkable mask up to this distance.
-# 8 m (was 3 m) ensures farther obstacles are also excluded from the safe-
-# path region so the arrow never points through them.
 BLOCK_DISTANCE_M = 8.0
 
 # Fraction of the lower-half search area that the largest open component
-# must cover to count as a real path.  A fixed pixel count would break
-# whenever frame resolution changes; a fraction is resolution-independent.
+# must cover to count as a real path.
 MIN_OPEN_REGION_FRACTION = 0.04
 
 # How far above a floor pixel (as a fraction of frame height) to look for a
 # wall/building/fence pixel before hard-blocking that column.
 WALL_COLUMN_CHECK_FRACTION = 0.35
 
+# ── Inference timeout ────────────────────────────────────────────────────────
+# Each model's inference call gets at most this many seconds.  If it exceeds
+# this limit a TimeoutError is raised and the endpoint returns a 504 JSON error
+# so the frontend can show a visible message instead of hanging indefinitely.
+INFERENCE_TIMEOUT_S = 20
+
+
+# ── Utility helpers ──────────────────────────────────────────────────────────
+
+def _rss_mb() -> str:
+    """Return current process RSS in MB as a human-readable string, or '?' if psutil unavailable."""
+    if not _PSUTIL_AVAILABLE:
+        return "? MB (psutil unavailable)"
+    try:
+        rss = _psutil.Process().memory_info().rss / (1024 * 1024)
+        return f"{rss:.0f} MB"
+    except Exception:
+        return "? MB"
+
+
+def log_memory(label: str) -> None:
+    """Print current RSS memory to stdout so it is visible in workflow logs."""
+    msg = f"[vision_service] MEM after {label}: {_rss_mb()} RSS"
+    print(msg, flush=True)
+    logger.info(msg)
+
+
+def run_with_timeout(fn, args=(), kwargs=None, timeout=INFERENCE_TIMEOUT_S, label="inference"):
+    """Run *fn* in a daemon thread; raise TimeoutError if it takes longer than *timeout* seconds.
+
+    Notes
+    -----
+    The thread itself cannot be forcibly killed — if it times out it will keep
+    running in the background until it finishes.  This is a Python limitation.
+    The important thing is that the calling thread (and the HTTP response) is
+    unblocked promptly.
+    """
+    if kwargs is None:
+        kwargs = {}
+
+    result_holder = [None]
+    error_holder = [None]
+
+    def _target():
+        try:
+            result_holder[0] = fn(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            error_holder[0] = exc
+
+    t = threading.Thread(target=_target, daemon=True, name=f"timeout-{label}")
+    t0 = time.monotonic()
+    t.start()
+    t.join(timeout=timeout)
+    elapsed = time.monotonic() - t0
+
+    if t.is_alive():
+        msg = (
+            f"{label} timed out after {timeout}s "
+            f"(elapsed ≥ {elapsed:.1f}s — thread still running in background)"
+        )
+        logger.error(msg)
+        print(f"[vision_service] TIMEOUT: {msg}", flush=True)
+        raise TimeoutError(msg)
+
+    if error_holder[0] is not None:
+        raise error_holder[0]
+
+    print(f"[vision_service] {label} completed in {elapsed:.2f}s", flush=True)
+    return result_holder[0]
+
 
 # ── Model loading ────────────────────────────────────────────────────────────
+# Models are loaded once at startup, sequentially, so that:
+#   (a) memory is allocated in a predictable order,
+#   (b) a failure in one model is immediately visible in the log with a clear
+#       error message rather than being masked by a parallel load.
+#
+# Model choices (lighter-weight variants that still deliver strong accuracy):
+#   YOLO   : yolo26l   (was 26x)  — ~30% fewer params, meaningfully faster CPU
+#   Depth  : Depth-Anything-V2-Metric-Indoor-Base-hf  (was Large)
+#   SegFmr : segformer-b3-finetuned-cityscapes-1024-1024  (was b5)
 
-logger.info("Loading YOLO26x model...")
-print("[vision_service] Loading YOLO26x model...", flush=True)
+print("[vision_service] ═══ STARTUP: loading models sequentially ═══", flush=True)
+logger.info("STARTUP: loading models sequentially")
+print(f"[vision_service] MEM at startup: {_rss_mb()} RSS", flush=True)
+
+# ── YOLO ─────────────────────────────────────────────────────────────────────
+_t0 = time.monotonic()
+print("[vision_service] Loading YOLO26l model...", flush=True)
+logger.info("Loading YOLO26l model...")
 try:
     from ultralytics import YOLO  # noqa: E402
 
-    yolo_model = YOLO("yolo26x.pt")
-    logger.info("YOLO26x model loaded.")
-    print("[vision_service] YOLO26x model loaded.", flush=True)
-except Exception as exc:
-    logger.exception("FATAL: failed to load YOLO26x model: %s", exc)
-    print(f"[vision_service] FATAL: YOLO26x load failed: {exc}", flush=True)
+    yolo_model = YOLO("yolo26l.pt")
+    _elapsed = time.monotonic() - _t0
+    logger.info("YOLO26l model loaded in %.1fs.", _elapsed)
+    print(f"[vision_service] YOLO26l model loaded in {_elapsed:.1f}s.", flush=True)
+    log_memory("YOLO load")
+except Exception as _exc:
+    logger.exception("FATAL: failed to load YOLO26l model: %s", _exc)
+    print(
+        f"[vision_service] FATAL: YOLO26l load failed after {time.monotonic()-_t0:.1f}s\n"
+        f"{traceback.format_exc()}",
+        flush=True,
+    )
     raise
 
-logger.info("Loading Depth Anything V2 (metric, indoor, large) model...")
-print("[vision_service] Loading Depth-Anything-V2-Metric-Indoor-Large...", flush=True)
+# ── Depth Anything V2 ─────────────────────────────────────────────────────────
+_t0 = time.monotonic()
+_DEPTH_MODEL = "depth-anything/Depth-Anything-V2-Metric-Indoor-Base-hf"
+print(f"[vision_service] Loading {_DEPTH_MODEL}...", flush=True)
+logger.info("Loading %s...", _DEPTH_MODEL)
 try:
     from transformers import pipeline  # noqa: E402
 
@@ -95,30 +195,51 @@ try:
     # this app's actual camera framing much better.
     depth_pipe = pipeline(
         task="depth-estimation",
-        model="depth-anything/Depth-Anything-V2-Metric-Indoor-Large-hf",
+        model=_DEPTH_MODEL,
         device=-1,  # CPU
     )
-    logger.info("Depth Anything V2 (Large) model loaded.")
-    print("[vision_service] Depth-Anything-V2-Large model loaded.", flush=True)
-except Exception as exc:
-    logger.exception("FATAL: failed to load Depth Anything V2 model: %s", exc)
-    print(f"[vision_service] FATAL: Depth model load failed: {exc}", flush=True)
+    _elapsed = time.monotonic() - _t0
+    logger.info("Depth model loaded in %.1fs.", _elapsed)
+    print(f"[vision_service] Depth model loaded in {_elapsed:.1f}s.", flush=True)
+    log_memory("Depth load")
+except Exception as _exc:
+    logger.exception("FATAL: failed to load Depth model: %s", _exc)
+    print(
+        f"[vision_service] FATAL: Depth model load failed after {time.monotonic()-_t0:.1f}s\n"
+        f"{traceback.format_exc()}",
+        flush=True,
+    )
     raise
 
-logger.info("Loading SegFormer (b5, Cityscapes) semantic segmentation model...")
-print("[vision_service] Loading SegFormer-b5-Cityscapes...", flush=True)
+# ── SegFormer ─────────────────────────────────────────────────────────────────
+_t0 = time.monotonic()
+_SEG_MODEL = "nvidia/segformer-b3-finetuned-cityscapes-1024-1024"
+print(f"[vision_service] Loading {_SEG_MODEL}...", flush=True)
+logger.info("Loading %s...", _SEG_MODEL)
 try:
     segmentation_pipe = pipeline(
         task="image-segmentation",
-        model="nvidia/segformer-b5-finetuned-cityscapes-1024-1024",
+        model=_SEG_MODEL,
         device=-1,  # CPU
     )
-    logger.info("SegFormer (b5) model loaded.  Vision service ready.")
-    print("[vision_service] SegFormer-b5 model loaded.  Ready.", flush=True)
-except Exception as exc:
-    logger.exception("FATAL: failed to load SegFormer model: %s", exc)
-    print(f"[vision_service] FATAL: SegFormer load failed: {exc}", flush=True)
+    _elapsed = time.monotonic() - _t0
+    logger.info("SegFormer-b3 model loaded in %.1fs.  Vision service ready.", _elapsed)
+    print(
+        f"[vision_service] SegFormer-b3 model loaded in {_elapsed:.1f}s.  Ready.",
+        flush=True,
+    )
+    log_memory("SegFormer load")
+except Exception as _exc:
+    logger.exception("FATAL: failed to load SegFormer model: %s", _exc)
+    print(
+        f"[vision_service] FATAL: SegFormer load failed after {time.monotonic()-_t0:.1f}s\n"
+        f"{traceback.format_exc()}",
+        flush=True,
+    )
     raise
+
+print("[vision_service] ═══ STARTUP COMPLETE — all models ready ═══", flush=True)
+logger.info("STARTUP COMPLETE — all models ready.  Total RSS: %s", _rss_mb())
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -208,25 +329,35 @@ def build_voice_sentence(closest: dict | None, path: dict, width: int) -> str:
 
 # ── Segmentation + path computation ─────────────────────────────────────────
 
+def _run_segmentation(image: Image.Image):
+    """Thin wrapper so run_with_timeout can call it cleanly."""
+    return segmentation_pipe(image)
+
+
 def compute_walkable_and_blocking_masks(
     image: Image.Image, width: int, height: int
 ) -> tuple[np.ndarray, np.ndarray]:
     """Run SegFormer once; return walkable_mask and blocking_mask as boolean arrays.
 
     Logs each label found so it is easy to see what the model detected per frame.
+    Raises TimeoutError if segmentation exceeds INFERENCE_TIMEOUT_S.
     """
-    try:
-        seg_results = segmentation_pipe(image)
-    except Exception as exc:
-        logger.exception("SegFormer segmentation failed: %s", exc)
-        print(f"[vision_service] ERROR: SegFormer failed: {exc}", flush=True)
-        raise
+    print(
+        f"[vision_service]   SEG start (timeout={INFERENCE_TIMEOUT_S}s)...",
+        flush=True,
+    )
+    seg_results = run_with_timeout(
+        _run_segmentation,
+        args=(image,),
+        timeout=INFERENCE_TIMEOUT_S,
+        label="SegFormer inference",
+    )
 
     found_labels = [r.get("label", "?") for r in seg_results]
     walkable_found = [l for l in found_labels if l in WALKABLE_LABELS]
     blocking_found = [l for l in found_labels if l in BLOCKING_LABELS]
     print(
-        f"[vision_service] Seg labels found: {found_labels} | "
+        f"[vision_service]   SEG labels: {found_labels} | "
         f"walkable={walkable_found} blocking={blocking_found}",
         flush=True,
     )
@@ -323,6 +454,7 @@ def compute_path(
     path_found = best_label is not None and best_area >= min_open_pixels
     target = None
     direction = None
+    _safety_check_failed = False
 
     if path_found:
         # Use the point deepest inside the open component (max of the
@@ -352,9 +484,6 @@ def compute_path(
         else:
             target = {"x": float(target_x), "y": float(target_y)}
             direction = direction_word(target_x, width)
-            _safety_check_failed = False
-    else:
-        _safety_check_failed = False
 
     # ── Status string ────────────────────────────────────────────────────────
     if best_label is None:
@@ -379,7 +508,7 @@ def compute_path(
         reason = f"open path, {best_area} px, direction={direction}"
 
     print(
-        f"[vision_service] Path: status={status} dir={direction} area={best_area}px "
+        f"[vision_service]   PATH: status={status} dir={direction} area={best_area}px "
         f"min={min_open_pixels}px target={target} | {reason}",
         flush=True,
     )
@@ -414,7 +543,7 @@ def compute_path(
 
 @app.route("/api/vision/healthz", methods=["GET"])
 def healthz():
-    return jsonify({"status": "ok"})
+    return jsonify({"status": "ok", "memory_rss": _rss_mb()})
 
 
 @app.route("/api/vision/predict", methods=["POST"])
@@ -430,32 +559,69 @@ def predict():
         return jsonify({"error": f"invalid image: {exc}"}), 400
 
     width, height = image.size
-    print(f"[vision_service] New frame: {width}x{height}", flush=True)
+
+    # ── Input size guard ─────────────────────────────────────────────────────
+    # Very large frames can cause each model's inference to stall for minutes
+    # and also exhaust RAM.  Cap at 8 MP (roughly 3264×2448 or any equivalent
+    # area) which is well above what a phone camera needs for navigation.
+    MAX_PIXELS = 8_000_000
+    if width * height > MAX_PIXELS:
+        msg = (
+            f"image too large: {width}×{height} = {width*height:,} px "
+            f"(max {MAX_PIXELS:,} px).  Resize before sending."
+        )
+        logger.warning(msg)
+        return jsonify({"error": msg}), 413
+
+    t_frame = time.monotonic()
+    print(
+        f"[vision_service] ── NEW FRAME {width}x{height} "
+        f"mem={_rss_mb()} ──",
+        flush=True,
+    )
 
     # ── YOLO object detection ────────────────────────────────────────────────
+    print(
+        f"[vision_service]   YOLO start (timeout={INFERENCE_TIMEOUT_S}s)...",
+        flush=True,
+    )
     try:
-        yolo_results = yolo_model.predict(
-            source=image,
-            conf=CONFIDENCE_THRESHOLD,
-            verbose=False,
+        yolo_results = run_with_timeout(
+            yolo_model.predict,
+            kwargs={"source": image, "conf": CONFIDENCE_THRESHOLD, "verbose": False},
+            timeout=INFERENCE_TIMEOUT_S,
+            label="YOLO inference",
         )[0]
         raw_box_count = len(yolo_results.boxes)
         logger.info("YOLO: %d raw detections (conf≥%.2f)", raw_box_count, CONFIDENCE_THRESHOLD)
         print(
-            f"[vision_service] YOLO: {raw_box_count} raw detections "
+            f"[vision_service]   YOLO: {raw_box_count} raw detections "
             f"(conf≥{CONFIDENCE_THRESHOLD})",
             flush=True,
         )
-        if raw_box_count == 0:
-            print("[vision_service] YOLO: no detections this frame", flush=True)
+    except TimeoutError as exc:
+        logger.error("YOLO timed out: %s", exc)
+        return jsonify({"error": f"object detection timed out: {exc}"}), 504
     except Exception as exc:
         logger.exception("YOLO detection failed: %s", exc)
-        print(f"[vision_service] ERROR: YOLO detection failed: {exc}", flush=True)
+        print(
+            f"[vision_service]   YOLO ERROR:\n{traceback.format_exc()}",
+            flush=True,
+        )
         return jsonify({"error": f"object detection failed: {exc}"}), 500
 
     # ── Depth estimation ─────────────────────────────────────────────────────
+    print(
+        f"[vision_service]   DEPTH start (timeout={INFERENCE_TIMEOUT_S}s)...",
+        flush=True,
+    )
     try:
-        depth_output = depth_pipe(image)
+        depth_output = run_with_timeout(
+            depth_pipe,
+            args=(image,),
+            timeout=INFERENCE_TIMEOUT_S,
+            label="Depth inference",
+        )
         predicted_depth = depth_output["predicted_depth"]
         if predicted_depth.dim() == 2:
             predicted_depth = predicted_depth.unsqueeze(0).unsqueeze(0)
@@ -472,17 +638,23 @@ def predict():
         finite = depth_map[np.isfinite(depth_map)]
         if finite.size > 0:
             print(
-                f"[vision_service] Depth map: min={finite.min():.2f}m "
+                f"[vision_service]   DEPTH map: min={finite.min():.2f}m "
                 f"max={finite.max():.2f}m mean={finite.mean():.2f}m "
                 f"finite={finite.size}/{depth_map.size}",
                 flush=True,
             )
         else:
             logger.error("Depth map contains NO finite values — depth estimation may have failed")
-            print("[vision_service] ERROR: depth map is entirely non-finite", flush=True)
+            print("[vision_service]   DEPTH ERROR: map is entirely non-finite", flush=True)
+    except TimeoutError as exc:
+        logger.error("Depth timed out: %s", exc)
+        return jsonify({"error": f"depth estimation timed out: {exc}"}), 504
     except Exception as exc:
         logger.exception("Depth estimation failed: %s", exc)
-        print(f"[vision_service] ERROR: depth estimation failed: {exc}", flush=True)
+        print(
+            f"[vision_service]   DEPTH ERROR:\n{traceback.format_exc()}",
+            flush=True,
+        )
         return jsonify({"error": f"depth estimation failed: {exc}"}), 500
 
     # ── Build candidate list ──────────────────────────────────────────────────
@@ -530,7 +702,7 @@ def predict():
         )
 
     print(
-        f"[vision_service] Candidates after depth filter: {len(candidates)}/{raw_box_count}"
+        f"[vision_service]   Candidates after depth filter: {len(candidates)}/{raw_box_count}"
         + (f" | dropped: {dropped_reasons}" if dropped_reasons else ""),
         flush=True,
     )
@@ -541,7 +713,7 @@ def predict():
             raw_box_count, dropped_reasons,
         )
         print(
-            f"[vision_service] ERROR: all {raw_box_count} YOLO boxes dropped. "
+            f"[vision_service]   ERROR: all {raw_box_count} YOLO boxes dropped. "
             f"Reasons: {dropped_reasons}",
             flush=True,
         )
@@ -567,24 +739,25 @@ def predict():
             image, width, height
         )
         path = compute_path(walkable_mask, blocking_mask, candidates, width, height)
+    except TimeoutError as exc:
+        logger.error("Segmentation timed out: %s", exc)
+        return jsonify({"error": f"segmentation timed out: {exc}"}), 504
     except Exception as exc:
         logger.exception("Path computation failed: %s", exc)
-        print(f"[vision_service] ERROR: path computation failed: {exc}", flush=True)
-        path = {
-            "overlay_png": None,
-            "found": False,
-            "target": None,
-            "direction": None,
-            "status": "error",
-            "reason": f"path computation failed: {exc}",
-        }
+        print(
+            f"[vision_service]   PATH ERROR:\n{traceback.format_exc()}",
+            flush=True,
+        )
+        return jsonify({"error": f"path computation failed: {exc}"}), 500
 
     closest = min(candidates, key=lambda c: c["distance_m"]) if candidates else None
     voice_sentence = build_voice_sentence(closest, path, width)
     log_sentence = build_log_sentence(closest, width)
 
+    t_total = time.monotonic() - t_frame
     logger.info(
-        "predict: detections=%d closest=%s path=%s(%s) voice=%r",
+        "predict done in %.2fs: detections=%d closest=%s path=%s(%s) voice=%r",
+        t_total,
         len(candidates),
         closest["label"] if closest else None,
         path["status"],
@@ -592,10 +765,12 @@ def predict():
         voice_sentence,
     )
     print(
-        f"[vision_service] Result: detections={len(candidates)} "
+        f"[vision_service] ── FRAME DONE in {t_total:.2f}s "
+        f"dets={len(candidates)} "
         f"closest={closest['label'] if closest else None} "
         f"path={path['status']}({path['direction']}) "
-        f"voice={voice_sentence!r}",
+        f"voice={voice_sentence!r} "
+        f"mem={_rss_mb()} ──",
         flush=True,
     )
 

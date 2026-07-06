@@ -210,10 +210,27 @@ export default function Home() {
       const formData = new FormData();
       formData.append("image", blob, "frame.jpg");
 
-      const response = await fetch(getVisionApiUrl(), {
-        method: "POST",
-        body: formData,
-      });
+      // Hard client-side timeout: if the server takes longer than 65 s
+      // (5 s more than the per-model server timeout of 20 s × 3 stages)
+      // abort the request so the browser never hangs indefinitely.
+      const abort = new AbortController();
+      const abortTimer = window.setTimeout(() => abort.abort(), 65_000);
+
+      let response: Response;
+      try {
+        response = await fetch(getVisionApiUrl(), {
+          method: "POST",
+          body: formData,
+          signal: abort.signal,
+        });
+      } catch (fetchErr) {
+        if (fetchErr instanceof DOMException && fetchErr.name === "AbortError") {
+          throw new Error("Request timed out after 65 s — server may be overloaded");
+        }
+        throw fetchErr;
+      } finally {
+        window.clearTimeout(abortTimer);
+      }
 
       if (!runningRef.current) return;
 

@@ -1,1 +1,2 @@
 artifacts/api-server/yolo26x.pt filter=lfs diff=lfs merge=lfs -text
+artifacts/api-server/yolo26l.pt filter=lfs diff=lfs merge=lfs -text
