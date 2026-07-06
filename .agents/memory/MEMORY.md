@@ -1,4 +1,5 @@
 - [ML package install via uv](ml-python-uv-install.md) — heavy ML pip packages (transformers, ultralytics) can fail uv's project resolver; install directly into the venv instead.
+- [Wayfinder path overlay & arrow safety](wayfinder-path-overlay-design.md) — overlay draw order, arrow safety check, and current tuning values for the vision pipeline.
 - [Multi-service artifact.toml](multi-service-artifact-toml.md) — adding a second `[[services]]` block (e.g. a Python backend alongside an existing Node service) has TOML ordering and path gotchas.
 - [HF image-segmentation pipeline](hf-image-segmentation-pipeline.md) — semantic segmentation via `pipeline(task="image-segmentation")` already returns full-size per-class masks, no manual argmax/resize needed.
 - [CPU vision model selection](cpu-vision-model-selection.md) — SegFormer b0 (not b1) and Depth-Anything-V2 Indoor (not Outdoor) checkpoints for a fast, accurate CPU pedestrian vision pipeline.

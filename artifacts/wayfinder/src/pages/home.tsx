@@ -250,11 +250,11 @@ export default function Home() {
               )
               .join(", ")
           : "none";
-      const pathSummary = path
-        ? `${path.status}${path.direction ? ` (${path.direction})` : ""} — ${path.reason}`
+      const pathStatus = path
+        ? `${path.status}${path.direction ? `→${path.direction}` : ""} [${path.reason}]`
         : "unknown";
       appendLog(
-        `spoke: "${text}" | raw: ${logSentence} | detections: ${detSummary} | path: ${pathSummary}`
+        `voice: "${text}" | raw: ${logSentence} | dets: ${detSummary} | path: ${pathStatus}`
       );
     } catch (err) {
       const message = err instanceof Error ? err.message : "Unknown error";

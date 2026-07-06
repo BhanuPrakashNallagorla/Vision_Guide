@@ -4,10 +4,12 @@ A mobile-friendly web app that helps visually impaired users navigate by pointin
 
 ## Run & Operate
 
-- Frontend (`wayfinder` artifact) and backend services run automatically via their workflows — use the preview pane, no manual start needed.
+- Two workflows run the app: **Wayfinder** (React frontend, port 5173) and **Vision Service** (Python Flask, port 8000). Both auto-start; use the preview pane and select the Wayfinder workflow.
+- The Vite dev server proxies `/api/vision` → `http://localhost:8000` so the frontend's `${BASE_URL}api/vision/predict` calls reach Flask directly.
 - `pnpm --filter @workspace/wayfinder run typecheck` — typecheck the frontend
-- Vision backend: `artifacts/api-server/vision_service/app.py` (Flask), runs as the "Vision Service" workflow on port 8082, proxied at `/api/vision`.
+- Vision backend: `artifacts/api-server/vision_service/app.py` (Flask), runs as the "Vision Service" workflow on port 8000.
 - No database or OpenAPI codegen involved — the frontend calls the Flask endpoint directly via `fetch`.
+- **Clean install note:** `transformers`, `ultralytics`, `timm`, `accelerate` cannot be installed via `uv add` due to python-version marker conflicts in the workspace resolver. Run `scripts/post-merge.sh` after a fresh clone, or install manually: `VIRTUAL_ENV=$(python3 -c 'import site; print(site.getsitepackages()[0])' | sed 's|/lib/python.*/site-packages||') uv pip install transformers ultralytics timm accelerate huggingface-hub`
 
 ## Stack
 
