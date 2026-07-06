@@ -30,3 +30,14 @@ NODE_ENV = "production"
 
 [services.production.health.startup]
 path = "/api/healthz"
+
+[[services]]
+localPort = 8082
+name = "Vision Service"
+paths = ["/api/vision"]
+
+[services.env]
+PORT = "8082"
+
+[services.development]
+run = "python3 vision_service/app.py"

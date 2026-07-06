@@ -1,0 +1,31 @@
+kind = "web"
+previewPath = "/"
+title = "Wayfinder"
+version = "1.0.0"
+id = "artifacts/wayfinder"
+router = "path"
+
+[[integratedSkills]]
+name = "react-vite"
+version = "1.0.0"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 22558
+
+[services.development]
+run = "pnpm --filter @workspace/wayfinder run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/wayfinder", "run", "build" ]
+publicDir = "artifacts/wayfinder/dist/public"
+serve = "static"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "22558"
+BASE_PATH = "/"
