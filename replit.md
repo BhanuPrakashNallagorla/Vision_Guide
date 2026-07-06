@@ -13,9 +13,12 @@ A mobile-friendly web app that helps visually impaired users navigate by pointin
 
 - Frontend: React + Vite (`artifacts/wayfinder`), plain `fetch` (no generated API client, since the backend is Flask not the TS api-server)
 - Backend: Python 3.11 + Flask, a second service inside the `api-server` artifact
-- Object detection: `ultralytics` YOLO26x (`yolo26x.pt`)
-- Depth estimation: HuggingFace `transformers` pipeline, `depth-anything/Depth-Anything-V2-Metric-Outdoor-Large-hf` (metric depth in meters)
-- Inference runs on CPU (no GPU in this environment); both models load once at process startup, not per-request
+- Object detection: `ultralytics` YOLO26n (`yolo26n.pt`, lightweight variant for CPU speed)
+- Depth estimation: HuggingFace `transformers` pipeline, `depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf` (metric depth in meters — see Gotchas re: Indoor vs Outdoor checkpoint choice)
+- Semantic segmentation (walkable path + wall/building/fence blocking): HuggingFace `transformers` pipeline, `nvidia/segformer-b0-finetuned-cityscapes-1024-1024` (see Gotchas re: b0 vs b1)
+- All frames are downscaled to 480px height before inference (aspect-preserved); detection boxes/path target are scaled back up to the original frame for the frontend to draw on
+- Inference runs on CPU (no GPU in this environment); all three models load once at process startup, not per-request
+- Full predict round-trip: ~1.3-2s/frame on this 480p pipeline (was 7-9s before the b0 segmentation swap)
 
 ## Where things live
 
@@ -42,6 +45,7 @@ _Populate as you build — explicit user instructions worth remembering across s
 
 - Heavy ML pip installs (`transformers`, `ultralytics`) may fail via the normal package-install path due to the workspace's global uv resolver constraints — see `.agents/memory/ml-python-uv-install.md` for the workaround.
 - `ultralytics`/`opencv-python` require system `libGL.so.1` — install via Nix system packages if missing.
+- See `.agents/memory/cpu-vision-model-selection.md` for why SegFormer b0 (not b1) and the Indoor (not Outdoor) Depth-Anything-V2 checkpoint were chosen — both are non-obvious and easy to regress back to if re-optimizing this pipeline later.
 
 ## Pointers
 

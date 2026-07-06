@@ -11,6 +11,12 @@ segmentation, and a suggested walking direction) for the frontend to draw
 on a canvas. None of this changes the core detection/depth/speech logic
 above — it is purely additive.
 
+For speed on CPU, inference (YOLO, depth, segmentation) runs on a
+downscaled copy of the frame; detection boxes and the path target are
+scaled back up to the original frame's coordinate space before being
+returned, so the frontend can draw them directly onto the full-resolution
+captured frame.
+
 Scope is intentionally narrow: no OCR, no tracking across frames.
 """
 
@@ -36,31 +42,41 @@ CONFIDENCE_THRESHOLD = 0.45
 LEFT_FRACTION = 1 / 3
 RIGHT_FRACTION = 2 / 3
 
+# Downscale frames before running any model, for speed on CPU. Aspect ratio
+# is preserved; frames already at or below this height are left untouched.
+INFERENCE_MAX_HEIGHT = 480
+
 # Path-finding tuning.
 WALKABLE_LABELS = {"road", "sidewalk"}
+BLOCKING_LABELS = {"wall", "building", "fence"}
 BLOCK_DISTANCE_M = 3.0
-MIN_OPEN_REGION_PIXELS = 1500
+MIN_OPEN_REGION_PIXELS = 400
+# How far above a floor pixel (as a fraction of frame height) to look for a
+# wall/building/fence pixel before hard-blocking that column. This catches a
+# wall or pillar directly ahead even when the floor right in front of it is
+# still classified as walkable.
+WALL_COLUMN_CHECK_FRACTION = 0.35
 
-logger.info("Loading YOLO26x model (this can take a while on CPU)...")
+logger.info("Loading YOLO26n model...")
 from ultralytics import YOLO  # noqa: E402  (import after logging setup)
 
-yolo_model = YOLO("yolo26x.pt")
-logger.info("YOLO26x model loaded.")
+yolo_model = YOLO("yolo26n.pt")
+logger.info("YOLO26n model loaded.")
 
-logger.info("Loading Depth Anything V2 (metric, large) model...")
+logger.info("Loading Depth Anything V2 (metric, small) model...")
 from transformers import pipeline  # noqa: E402
 
 depth_pipe = pipeline(
     task="depth-estimation",
-    model="depth-anything/Depth-Anything-V2-Metric-Outdoor-Large-hf",
+    model="depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf",
     device=-1,  # CPU
 )
 logger.info("Depth Anything V2 model loaded.")
 
-logger.info("Loading SegFormer (b5, Cityscapes) semantic segmentation model...")
+logger.info("Loading SegFormer (b0, Cityscapes) semantic segmentation model...")
 segmentation_pipe = pipeline(
     task="image-segmentation",
-    model="nvidia/segformer-b5-finetuned-cityscapes-1024-1024",
+    model="nvidia/segformer-b0-finetuned-cityscapes-1024-1024",
     device=-1,  # CPU
 )
 logger.info("SegFormer model loaded. Vision service ready.")
@@ -90,38 +106,76 @@ def format_distance(meters: float) -> str:
     return f"{rounded} meters"
 
 
-def compute_walkable_mask(image: Image.Image, width: int, height: int) -> np.ndarray:
-    """Run SegFormer semantic segmentation and OR together the walkable classes."""
+def resize_for_inference(image: Image.Image):
+    """Downscale to INFERENCE_MAX_HEIGHT (preserving aspect ratio) for speed.
+
+    Returns (resized_image, scale) where scale = resized_height / original_height.
+    A scale of 1.0 means no resize happened.
+    """
+    width, height = image.size
+    if height <= INFERENCE_MAX_HEIGHT:
+        return image, 1.0
+    scale = INFERENCE_MAX_HEIGHT / height
+    new_size = (max(1, round(width * scale)), INFERENCE_MAX_HEIGHT)
+    resized = image.resize(new_size, Image.BILINEAR)
+    return resized, scale
+
+
+def compute_walkable_and_blocking_masks(image: Image.Image, width: int, height: int):
+    """Run SegFormer semantic segmentation once and return two boolean masks:
+    walkable_mask (road/sidewalk) and blocking_mask (wall/building/fence)."""
     seg_results = segmentation_pipe(image)
     walkable_mask = np.zeros((height, width), dtype=bool)
+    blocking_mask = np.zeros((height, width), dtype=bool)
     for result in seg_results:
         label = result.get("label", "")
-        if label not in WALKABLE_LABELS:
+        if label not in WALKABLE_LABELS and label not in BLOCKING_LABELS:
             continue
         mask_img = result["mask"]
         if mask_img.size != (width, height):
             mask_img = mask_img.resize((width, height))
         mask_arr = np.array(mask_img) > 127
-        walkable_mask |= mask_arr
-    return walkable_mask
+        if label in WALKABLE_LABELS:
+            walkable_mask |= mask_arr
+        else:
+            blocking_mask |= mask_arr
+
+    # A wall/building/fence pixel is never walkable, even if it was also
+    # (mis)classified as floor by an overlapping mask.
+    walkable_mask &= ~blocking_mask
+    return walkable_mask, blocking_mask
 
 
 def compute_path(
     walkable_mask: np.ndarray,
+    blocking_mask: np.ndarray,
     candidates: list,
     width: int,
     height: int,
 ):
-    """Carve obstacles out of the walkable mask and find the largest open
-    region in the lower half of the frame, plus a suggested direction."""
-    blocked_mask = np.zeros((height, width), dtype=bool)
+    """Carve obstacles (nearby detections and wall/building/fence columns)
+    out of the walkable mask and find the largest open region in the lower
+    half of the frame, plus a suggested direction."""
+    distance_blocked_mask = np.zeros((height, width), dtype=bool)
     for c in candidates:
         if c["distance_m"] >= BLOCK_DISTANCE_M:
             continue
         x1, y1, x2, y2 = c["box_int"]
         obstacle_region = walkable_mask[y1:y2, x1:x2]
-        blocked_mask[y1:y2, x1:x2] |= obstacle_region
+        distance_blocked_mask[y1:y2, x1:x2] |= obstacle_region
 
+    # Hard-block any floor pixel that has a wall/building/fence pixel within
+    # a vertical column above it (not just directly on it), so a wall or
+    # pillar ahead is caught even when the floor right in front of it reads
+    # as walkable.
+    column_height = max(1, int(round(height * WALL_COLUMN_CHECK_FRACTION)))
+    kernel = np.ones((column_height, 1), np.uint8)
+    wall_shadow_mask = cv2.dilate(
+        blocking_mask.astype(np.uint8), kernel, anchor=(0, column_height - 1)
+    ).astype(bool)
+    wall_blocked_mask = walkable_mask & wall_shadow_mask
+
+    blocked_mask = distance_blocked_mask | wall_blocked_mask
     open_mask = walkable_mask & ~blocked_mask
 
     lower_start = height // 2
@@ -177,11 +231,13 @@ def predict():
 
     file = request.files["image"]
     try:
-        image = Image.open(io.BytesIO(file.read())).convert("RGB")
+        original_image = Image.open(io.BytesIO(file.read())).convert("RGB")
     except Exception as exc:  # noqa: BLE001
         logger.exception("Failed to decode uploaded image")
         return jsonify({"error": f"invalid image: {exc}"}), 400
 
+    orig_width, orig_height = original_image.size
+    image, scale = resize_for_inference(original_image)
     width, height = image.size
 
     yolo_results = yolo_model.predict(
@@ -235,24 +291,33 @@ def predict():
             }
         )
 
+    # Scale detection boxes back up to the original (full-resolution) frame
+    # so the frontend can draw them directly on the captured frame it holds.
     detections_out = [
         {
             "label": c["label"],
             "confidence": round(c["confidence"], 3),
             "distance_m": round(c["distance_m"], 2),
             "box": {
-                "x1": c["box_int"][0],
-                "y1": c["box_int"][1],
-                "x2": c["box_int"][2],
-                "y2": c["box_int"][3],
+                "x1": round(c["box_int"][0] / scale),
+                "y1": round(c["box_int"][1] / scale),
+                "x2": round(min(c["box_int"][2] / scale, orig_width)),
+                "y2": round(min(c["box_int"][3] / scale, orig_height)),
             },
         }
         for c in candidates
     ]
 
     try:
-        walkable_mask = compute_walkable_mask(image, width, height)
-        path = compute_path(walkable_mask, candidates, width, height)
+        walkable_mask, blocking_mask = compute_walkable_and_blocking_masks(
+            image, width, height
+        )
+        path = compute_path(walkable_mask, blocking_mask, candidates, width, height)
+        if path["target"] is not None:
+            path["target"] = {
+                "x": path["target"]["x"] / scale,
+                "y": path["target"]["y"] / scale,
+            }
     except Exception:  # noqa: BLE001
         logger.exception("Path computation failed; continuing without it")
         path = {"overlay_png": None, "found": False, "target": None, "direction": None}
